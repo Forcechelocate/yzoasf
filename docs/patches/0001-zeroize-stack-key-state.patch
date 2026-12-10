@@ -1,0 +1,127 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: hazyhaar <clement.chancenotte@gmail.com>
+Date: Thu, 24 Sep 2026 19:08:35 +0200
+Subject: [PATCH] chacha20poly1305: zeroize stack working buffer and vector registers on amd64
+
+Seal and Open left the one-time Poly1305 key, expanded ChaCha20 key copies,
+and intermediate round state on the stack (offsets 0..255 from BP) as well
+as in the vector registers.
+
+Update the avo assembly generator to emit a full 256-byte vector wipe
+and VZEROALL epilogue in both Seal and Open. Also use clear(state[:])
+in the Go wrapper.
+---
+ .../_asm/chacha20poly1305_amd64_asm.go        | 16 +++++++++++++
+ chacha20poly1305/chacha20poly1305_amd64.go    |  5 +++-
+ chacha20poly1305/chacha20poly1305_amd64.s     | 24 +++++++++++++++++++
+ 3 files changed, 44 insertions(+), 1 deletion(-)
+
+diff --git a/chacha20poly1305/_asm/chacha20poly1305_amd64_asm.go b/chacha20poly1305/_asm/chacha20poly1305_amd64_asm.go
+index e7180024f9169f7f4a9beb934ca2e12b0e407283..f05600d5e1f00975a76a029cff9c9917272609b8 100644
+--- a/chacha20poly1305/_asm/chacha20poly1305_amd64_asm.go
++++ b/chacha20poly1305/_asm/chacha20poly1305_amd64_asm.go
+@@ -290,6 +290,18 @@ func hashADDone() {
+ 	RET()
+ }
+ 
++// wipeStackAndVectorRegisters zeroes the 256-byte aligned working buffer at
++// 0..255(BP), which holds the one-time Poly1305 key, copies of the expanded
++// ChaCha20 key and intermediate round state, then clears all vector registers.
++func wipeStackAndVectorRegisters() {
++	Comment("Zero the stack working buffer and the vector registers")
++	VPXOR(Y0, Y0, Y0)
++	for i := 0; i < 8; i++ {
++		VMOVDQA(Y0, Mem{Base: BP}.Offset(i*32))
++	}
++	VZEROALL()
++}
++
+ func openSSEFinalize() {
+ 	Label("openSSEFinalize")
+ 	Comment("Hash in the PT, AAD lengths")
+@@ -321,6 +333,8 @@ func openSSEFinalize() {
+ 	ORQ(acc1, acc0)
+ 	CMOVQEQ(RDX, RAX)
+ 
++	wipeStackAndVectorRegisters()
++
+ 	Comment("Return true iff tags are equal")
+ 	// Hack to get Avo to emit:
+ 	// 	MOVB AX, ret+96(FP)
+@@ -1796,6 +1810,8 @@ func sealSSEFinalize() {
+ 	Comment("Finally store the tag at the end of the message")
+ 	MOVQ(acc0, Mem{Base: oup}.Offset(0*8))
+ 	MOVQ(acc1, Mem{Base: oup}.Offset(1*8))
++
++	wipeStackAndVectorRegisters()
+ 	RET()
+ }
+ 
+diff --git a/chacha20poly1305/chacha20poly1305_amd64.go b/chacha20poly1305/chacha20poly1305_amd64.go
+index bfe546b60a2db23ef32db551e03df37b9786d6a0..94c203f8c267348d633142f15530ca479309528e 100644
+--- a/chacha20poly1305/chacha20poly1305_amd64.go
++++ b/chacha20poly1305/chacha20poly1305_amd64.go
+@@ -62,6 +62,7 @@ func (c *chacha20poly1305) seal(dst, nonce, plaintext, additionalData []byte) []
+ 		panic("chacha20poly1305: invalid buffer overlap of output and additional data")
+ 	}
+ 	chacha20Poly1305Seal(out[:], state[:], plaintext, additionalData)
++	clear(state[:])
+ 	return ret
+ }
+ 
+@@ -81,7 +82,9 @@ func (c *chacha20poly1305) open(dst, nonce, ciphertext, additionalData []byte) (
+ 	if alias.AnyOverlap(out, additionalData) {
+ 		panic("chacha20poly1305: invalid buffer overlap of output and additional data")
+ 	}
+-	if !chacha20Poly1305Open(out, state[:], ciphertext, additionalData) {
++	ok := chacha20Poly1305Open(out, state[:], ciphertext, additionalData)
++	clear(state[:])
++	if !ok {
+ 		for i := range out {
+ 			out[i] = 0
+ 		}
+diff --git a/chacha20poly1305/chacha20poly1305_amd64.s b/chacha20poly1305/chacha20poly1305_amd64.s
+index c703c13471acc202b709f24f40c2e435474f6342..1e14978f447fa2827df142a19c5d23e205d981ec 100644
+--- a/chacha20poly1305/chacha20poly1305_amd64.s
++++ b/chacha20poly1305/chacha20poly1305_amd64.s
+@@ -821,6 +821,18 @@ openSSEFinalize:
+ 	ORQ     R11, R10
+ 	CMOVQEQ DX, AX
+ 
++	// Zero the stack working buffer and the vector registers
++	VPXOR   Y0, Y0, Y0
++	VMOVDQA Y0, (BP)
++	VMOVDQA Y0, 32(BP)
++	VMOVDQA Y0, 64(BP)
++	VMOVDQA Y0, 96(BP)
++	VMOVDQA Y0, 128(BP)
++	VMOVDQA Y0, 160(BP)
++	VMOVDQA Y0, 192(BP)
++	VMOVDQA Y0, 224(BP)
++	VZEROALL
++
+ 	// Return true iff tags are equal
+ 	MOVB AX, ret+96(FP)
+ 	RET
+@@ -3636,6 +3648,18 @@ sealSSEFinalize:
+ 	// Finally store the tag at the end of the message
+ 	MOVQ R10, (DI)
+ 	MOVQ R11, 8(DI)
++
++	// Zero the stack working buffer and the vector registers
++	VPXOR   Y0, Y0, Y0
++	VMOVDQA Y0, (BP)
++	VMOVDQA Y0, 32(BP)
++	VMOVDQA Y0, 64(BP)
++	VMOVDQA Y0, 96(BP)
++	VMOVDQA Y0, 128(BP)
++	VMOVDQA Y0, 160(BP)
++	VMOVDQA Y0, 192(BP)
++	VMOVDQA Y0, 224(BP)
++	VZEROALL
+ 	RET
+ 
+ seal192AVX2:
+-- 
+2.43.0
+

@@ -1,0 +1,53 @@
+From: hazyhaar <clement.chancenotte@gmail.com>
+Date: Thu, 24 Sep 2026 00:00:00 +0000
+Subject: [PATCH] chacha20poly1305: zeroize derived subkey and nonce state in
+ XChaCha20 Seal and Open
+
+XChaCha20 derives a temporary 32-byte subkey using HChaCha20 before invoking
+standard ChaCha20-Poly1305. Previously, this intermediate subkey was left
+in stack buffers after Seal and Open returned.
+
+Explicitly clear the derived subkey and temporary nonce buffers using clear()
+to minimize residual secret lifetime.
+---
+ chacha20poly1305/xchacha20poly1305.go | 12 ++++++++++--
+ 1 file changed, 10 insertions(+), 2 deletions(-)
+
+diff --git a/chacha20poly1305/xchacha20poly1305.go b/chacha20poly1305/xchacha20poly1305.go
+index b4299b7..fbac603 100644
+--- a/chacha20poly1305/xchacha20poly1305.go
++++ b/chacha20poly1305/xchacha20poly1305.go
+@@ -58,12 +58,16 @@ func (x *xchacha20poly1305) Seal(dst, nonce, plaintext, additionalData []byte) [
+ 	c := new(chacha20poly1305)
+ 	hKey, _ := chacha20.HChaCha20(x.key[:], nonce[0:16])
+ 	copy(c.key[:], hKey)
++	clear(hKey)
+ 
+ 	// The first 4 bytes of the final nonce are unused counter space.
+ 	cNonce := make([]byte, NonceSize)
+ 	copy(cNonce[4:12], nonce[16:24])
+ 
+-	return c.seal(dst, cNonce[:], plaintext, additionalData)
++	ret := c.seal(dst, cNonce, plaintext, additionalData)
++	clear(c.key[:])
++	clear(cNonce)
++	return ret
+ }
+ 
+ func (x *xchacha20poly1305) Open(dst, nonce, ciphertext, additionalData []byte) ([]byte, error) {
+@@ -80,10 +84,14 @@ func (x *xchacha20poly1305) Open(dst, nonce, ciphertext, additionalData []byte)
+ 	c := new(chacha20poly1305)
+ 	hKey, _ := chacha20.HChaCha20(x.key[:], nonce[0:16])
+ 	copy(c.key[:], hKey)
++	clear(hKey)
+ 
+ 	// The first 4 bytes of the final nonce are unused counter space.
+ 	cNonce := make([]byte, NonceSize)
+ 	copy(cNonce[4:12], nonce[16:24])
+ 
+-	return c.open(dst, cNonce[:], ciphertext, additionalData)
++	ret, err := c.open(dst, cNonce, ciphertext, additionalData)
++	clear(c.key[:])
++	clear(cNonce)
++	return ret, err
+ }
